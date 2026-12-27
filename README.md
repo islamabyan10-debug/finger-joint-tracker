@@ -40,7 +40,31 @@ python finger_tracker.py --source finger.mp4
 python finger_tracker.py --source finger.png
 ```
 
-On the first frame, click the landmarks in this order:
+Put colored dots on the finger. Use three colors in this layout:
+
+| Marker | Place on |
+| --- | --- |
+| Red | `palm ref`, behind the knuckle on the palm side |
+| Green | `MCP`, `PIP` and `DIP`, one on each joint |
+| Blue | `tip`, on the fingertip |
+
+The program identifies each marker by its color, so the finger can move,
+rotate or bend freely. The three green dots are sorted along the finger from
+the red dot to the blue dot.
+
+If you use only green dots (five green dots, no red or blue), the program
+orders them left to right instead. In that case the palm-side dot must be on
+the left of the frame; add `--reverse-dots` if it is on the right.
+
+With a webcam, the window first shows the live camera. Get your hand in
+position, then press `Enter` or `Space` to freeze the frame. With a video
+file, the window freezes on the first frame.
+
+On the frozen frame, the five points are placed automatically from the
+markers. Press `Enter` or `Space` to start tracking. During tracking the
+markers are detected again on every frame, so fast motion does not lose
+them; optical flow covers any frame where a marker is hidden. To place the points by hand
+instead, press `R`, then click them in this order:
 
 1. `palm ref`
 2. `MCP`
@@ -50,9 +74,9 @@ On the first frame, click the landmarks in this order:
 
 | Key | Action |
 | --- | --- |
-| Left click | Add the next point |
-| `R` | Clear all points and click again |
-| `Enter` or `Space` | Start tracking after all five points are placed |
+| `Enter` or `Space` | Freeze the webcam frame; start tracking (auto or manual points) |
+| Left click | Add the next point (manual mode) |
+| `R` | Clear the auto points and click them by hand |
 | `Q` or `Esc` | Quit |
 
 The window stays open while the video or webcam runs. Press `Q` or `Esc` to
@@ -72,8 +96,8 @@ Use `--output` and `--csv` to choose different paths:
 python finger_tracker.py --source finger.mp4 --output result.mp4 --csv angles.csv
 ```
 
-For repeated runs without mouse clicks, give the five points directly. This
-also works without a display window:
+Without a display window, the program uses the colored markers automatically.
+You can also give the five points directly with `--points`:
 
 ```bash
 python finger_tracker.py --source finger.mp4 --no-display --points "95,300;180,302;245,304;285,322;320,360" --output result.mp4 --csv angles.csv

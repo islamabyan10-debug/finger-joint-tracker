@@ -6,14 +6,17 @@ OpenCV usage:
     python finger_tracker.py --source finger.mp4
     python finger_tracker.py --source finger.png
 
-At startup, click five points in this order:
-    palm reference -> MCP -> PIP -> DIP -> fingertip
+At startup, the five points (palm reference, MCP, PIP, DIP, fingertip) are
+placed automatically from colored markers: red = palm ref, blue = tip,
+green = the three joints. They are re-detected every frame. You can also
+click the points by hand after pressing R.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import math
 import sys
 from pathlib import Path
@@ -98,6 +101,107 @@ def _new_csv(path: Path):
     writer = csv.DictWriter(handle, fieldnames=CSV_FIELDS)
     writer.writeheader()
     return handle, writer
+
+
+# ---------------------------------------------------------------------------
+# Auto landmark placement (green dots)
+
+
+def _marker_masks(frame: np.ndarray) -> dict[str, np.ndarray]:
+    """Masks for bright red, green and blue markers (OpenCV hue 0..179)."""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+
+    def make_mask(h_ranges):
+        mask = None
+        for lo, hi in h_ranges:
+            part = cv2.inRange(
+                hsv,
+                np.array([lo, 90, 80], dtype=np.uint8),
+                np.array([hi, 255, 255], dtype=np.uint8),
+            )
+            mask = part if mask is None else cv2.bitwise_or(mask, part)
+        return mask
+
+    return {
+        "red": make_mask(((0, 10), (170, 179))),
+        "green": make_mask(((35, 85),)),
+        "blue": make_mask(((100, 135),)),
+    }
+
+
+def _blob_centroids(mask: np.ndarray, min_area: int = 6) -> list[np.ndarray]:
+    """Return centroids of mask blobs, largest first."""
+    count, _labels, stats, centroids = cv2.connectedComponentsWithStats(
+        mask, connectivity=8
+    )
+    blobs = []
+    for i in range(1, count):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area >= min_area:
+            blobs.append((area, centroids[i]))
+    blobs.sort(key=lambda item: item[0], reverse=True)
+    return [centroid for _area, centroid in blobs]
+
+
+def _order_chain(points: np.ndarray) -> np.ndarray:
+    """Order points along the shortest path, palm-side end first (leftmost)."""
+    best_perm = None
+    best_length = float("inf")
+    for perm in itertools.permutations(range(len(points))):
+        length = 0.0
+        for a, b in zip(perm, perm[1:]):
+            length += float(np.linalg.norm(points[a] - points[b]))
+        if length < best_length:
+            best_length = length
+            best_perm = perm
+    ordered = points[list(best_perm)]
+    start, end = ordered[0], ordered[-1]
+    if (float(start[0]), float(start[1])) > (float(end[0]), float(end[1])):
+        ordered = ordered[::-1]
+    return ordered
+
+
+def detect_marker_points(frame: np.ndarray, reverse: bool = False) -> np.ndarray | None:
+    """Find the colored markers and return five points in finger order.
+
+    Color scheme: red = palm ref, blue = tip, green = the three joints
+    (MCP, PIP, DIP). The green dots are ordered along the shortest path from
+    red to blue. As a fallback, five green dots are ordered left to right
+    (use reverse=True when the palm side is on the right).
+
+    Returns an array of shape (5, 2) in order palm_ref, MCP, PIP, DIP, tip,
+    or None when the markers are not visible.
+    """
+    masks = _marker_masks(frame)
+    reds = _blob_centroids(masks["red"])
+    blues = _blob_centroids(masks["blue"])
+    greens = _blob_centroids(masks["green"])
+
+    if reds and blues and len(greens) >= 3:
+        palm = np.asarray(reds[0], dtype=np.float32)
+        tip = np.asarray(blues[0], dtype=np.float32)
+        joints = [np.asarray(g, dtype=np.float32) for g in greens[:3]]
+        best_chain = None
+        best_length = float("inf")
+        for perm in itertools.permutations(range(len(joints))):
+            chain = [palm] + [joints[i] for i in perm] + [tip]
+            length = 0.0
+            for a, b in zip(chain, chain[1:]):
+                length += float(np.linalg.norm(b - a))
+            if length < best_length:
+                best_length = length
+                best_chain = chain
+        return np.ascontiguousarray(
+            np.array(best_chain, dtype=np.float32)
+        )
+
+    if len(greens) >= len(LANDMARK_NAMES):
+        pts = np.array(greens[: len(LANDMARK_NAMES)], dtype=np.float32)
+        ordered = _order_chain(pts)
+        if reverse:
+            ordered = ordered[::-1]
+        return np.ascontiguousarray(ordered, dtype=np.float32)
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -383,16 +487,20 @@ def annotate(
     return image
 
 
-def draw_selection(frame: np.ndarray, points) -> np.ndarray:
+def draw_selection(frame: np.ndarray, points, auto_placed: bool = False) -> np.ndarray:
     image = frame.copy()
-    _draw_panel(
-        image,
-        [
+    if auto_placed:
+        lines = [
+            "Auto points placed from the colored markers.",
+            "Enter/Space = start   R = clear and click manually   Q/Esc = quit",
+        ]
+    else:
+        lines = [
             "Click points in this order:",
             "1 palm ref (behind MCP), 2 MCP, 3 PIP, 4 DIP, 5 tip",
             "R = clear   Enter/Space = start   Q/Esc = quit",
-        ],
-    )
+        ]
+    _draw_panel(image, lines)
     _draw_point_links(image, points)
     _draw_points(image, points, [True] * len(points))
     return image
@@ -402,9 +510,18 @@ def draw_selection(frame: np.ndarray, points) -> np.ndarray:
 # Mouse and keyboard input
 
 
-def select_points(frame: np.ndarray):
-    """Show the first frame and let the user click five landmarks."""
-    points: list[tuple[float, float]] = []
+def select_points(frame: np.ndarray, initial_points=None):
+    """Show the first frame and let the user click five landmarks.
+
+    If initial_points has five points (auto placement), they are shown for
+    confirmation and the user can clear them with R to click manually.
+    """
+    if initial_points is None:
+        initial_points = []
+    points: list[tuple[float, float]] = [
+        (float(x), float(y)) for x, y in initial_points
+    ]
+    auto_placed = len(points) == len(LANDMARK_NAMES)
 
     def on_mouse(event, x, y, _flags, _param):
         if event == cv2.EVENT_LBUTTONDOWN and len(points) < len(LANDMARK_NAMES):
@@ -414,14 +531,44 @@ def select_points(frame: np.ndarray):
     cv2.setMouseCallback(WINDOW, on_mouse)
     try:
         while True:
-            cv2.imshow(WINDOW, draw_selection(frame, points))
+            cv2.imshow(WINDOW, draw_selection(frame, points, auto_placed))
             key = cv2.waitKey(30) & 0xFF
             if key in (13, 10, 32):
                 if len(points) == len(LANDMARK_NAMES):
                     return points
             elif key in (ord("r"), ord("R")):
                 points.clear()
+                auto_placed = False
             elif key in (27, ord("q"), ord("Q")):
+                return None
+            if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                return None
+    finally:
+        cv2.destroyAllWindows()
+
+
+def capture_live_frame(cap):
+    """Show the live camera until the user freezes a frame."""
+    cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise RuntimeError("No frames could be read from the camera.")
+            preview = frame.copy()
+            _draw_panel(
+                preview,
+                [
+                    "Get your hand in position.",
+                    "Space/Enter = freeze this frame and choose points",
+                    "Q/Esc = quit",
+                ],
+            )
+            cv2.imshow(WINDOW, preview)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (13, 10, 32):
+                return frame
+            if key in (27, ord("q"), ord("Q")):
                 return None
             if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 return None
@@ -458,9 +605,24 @@ def get_initial_points(frame: np.ndarray, args):
         points = list(args.points)
         _validate_inside(points, frame)
         return points
+    reverse = bool(getattr(args, "reverse_dots", False))
+    auto_points = detect_marker_points(frame, reverse=reverse)
     if args.no_display:
-        raise RuntimeError("--points is required when --no-display is used.")
-    points = select_points(frame)
+        if auto_points is None:
+            raise RuntimeError(
+                "No markers found. Use --points when --no-display is set."
+            )
+        points = [(float(x), float(y)) for x, y in auto_points]
+        _validate_inside(points, frame)
+        return points
+    if auto_points is not None:
+        print(
+            "Auto placed 5 points from the colored markers. "
+            "Press Enter/Space to start, or R to clear and click manually."
+        )
+    else:
+        print("No markers found automatically. Click the 5 points.")
+    points = select_points(frame, auto_points)
     if points is not None:
         _validate_inside(points, frame)
     return points
@@ -534,6 +696,18 @@ def process_video(source: str, args, output: Path, csv_path: Path) -> int:
         if not ok or first_frame is None:
             raise RuntimeError(f"No frames could be read from source: {source}")
 
+        # For a live camera without preset points, let the user see the live
+        # picture and freeze a frame when ready before clicking points.
+        if (
+            isinstance(capture_source, int)
+            and args.points is None
+            and not args.no_display
+        ):
+            first_frame = capture_live_frame(cap)
+            if first_frame is None:
+                print("Cancelled.")
+                return 0
+
         points = get_initial_points(first_frame, args)
         if points is None:
             print("Cancelled.")
@@ -572,6 +746,13 @@ def process_video(source: str, args, output: Path, csv_path: Path) -> int:
                     current_frame = next_frame
                     gray = cv2.cvtColor(current_frame, cv2.COLOR_BGR2GRAY)
                     tracker.update(gray)
+                    # Re-detect the colored markers so fast finger motion or
+                    # a lost point is recovered on the next frame.
+                    detected = detect_marker_points(
+                        current_frame, reverse=bool(getattr(args, "reverse_dots", False))
+                    )
+                    if detected is not None:
+                        tracker.reset(gray, detected)
                 points_now = tracker.points
                 valid_now = tracker.valid
                 timestamp = frame_index / fps
@@ -697,9 +878,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Forward-backward tracking error limit in pixels. Default: 1.5.",
     )
     parser.add_argument(
+        "--reverse-dots",
+        action="store_true",
+        help=(
+            "All-green fallback only: the palm-side green dot is on the right "
+            "of the frame instead of the left."
+        ),
+    )
+    parser.add_argument(
         "--no-display",
         action="store_true",
-        help="Do not open any window. Requires --points.",
+        help=(
+            "Do not open any window. Needs --points or visible markers."
+        ),
     )
     return parser
 

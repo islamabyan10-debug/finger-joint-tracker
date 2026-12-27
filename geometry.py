@@ -53,9 +53,10 @@ def included_angle_deg(previous, joint, next_point) -> float:
     if len1 <= 1e-9 or len2 <= 1e-9:
         return math.nan
 
-    cosine = (v1x * v2x + v1y * v2y) / (len1 * len2)
-    cosine = max(-1.0, min(1.0, cosine))
-    return math.degrees(math.acos(cosine))
+    cross = abs(v1x * v2y - v1y * v2x)
+    dot = v1x * v2x + v1y * v2y
+    # atan2 keeps full precision near 0 and 180 degrees, unlike acos.
+    return math.degrees(math.atan2(cross, dot))
 
 
 def compute_angles(points: Sequence[Optional[Sequence[float]]]) -> dict:
